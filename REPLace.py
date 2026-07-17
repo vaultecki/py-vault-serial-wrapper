@@ -1,14 +1,14 @@
-import os
-import sys
-import time
-import re
-import serial
-import shutil
-import logging
-import tempfile
 import argparse
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Set, List, Optional
+from typing import Optional
+
+import serial
 
 # Configure logging
 logging.basicConfig(
@@ -43,8 +43,8 @@ class Uploader:
             self,
             port: str,
             file_system_dir: Optional[str] = None,
-            excludes: Optional[List[str]] = None,
-            includes: Optional[List[str]] = None,
+            excludes: Optional[list[str]] = None,
+            includes: Optional[list[str]] = None,
             smash: bool = True,
             smash_level: int = 2,
             temp_dir: Optional[str] = None,
@@ -65,7 +65,7 @@ class Uploader:
             verbose: Print debug information
         """
         self.port = port
-        self.connection = None
+        self.connection: Optional[serial.Serial] = None
         self.rbuffer = ''
         self.dry_run = dry_run
         self.verbose = verbose
@@ -74,7 +74,7 @@ class Uploader:
             logger.setLevel(logging.DEBUG)
 
         # File system setup
-        self.file_system_dir = Path(file_system_dir or os.getcwd())
+        self.file_system_dir = Path(file_system_dir) if file_system_dir else Path.cwd()
         if not self.file_system_dir.exists():
             raise UploaderException(f"Directory not found: {self.file_system_dir}")
 
@@ -83,8 +83,8 @@ class Uploader:
         self.temp_dir.mkdir(exist_ok=True)
 
         # Exclusions and inclusions
-        self.excludes: Set[str] = self._process_list(excludes)
-        self.includes: Set[str] = self._process_list(includes)
+        self.excludes: set[str] = self._process_list(excludes)
+        self.includes: set[str] = self._process_list(includes)
 
         # Smashing configuration
         self.smash = smash
@@ -95,13 +95,13 @@ class Uploader:
         self.dirs_created = 0
         self.bytes_sent = 0
 
-    def _process_list(self, items: Optional[List[str]]) -> Set[str]:
+    def _process_list(self, items: Optional[list[str]]) -> set[str]:
         """Convert list to set of basenames."""
         if not items:
             return set()
         if isinstance(items, str):
             items = items.split()
-        return set(os.path.basename(x) for x in items)
+        return {Path(x).name for x in items}
 
     def _validate_port(self) -> bool:
         """Check if serial port is accessible."""
@@ -116,7 +116,7 @@ class Uploader:
         except serial.SerialException as e:
             raise SerialConnectionException(
                 f"Cannot access port {self.port}: {e}"
-            )
+            ) from e
 
     def _connect(self) -> None:
         """Establish serial connection."""
@@ -137,18 +137,18 @@ class Uploader:
             self.connection.flush()
 
             # Clear any pending input
-            self.connection.write([3, 3])  # Ctrl-C
+            self.connection.write(b'\x03\x03')  # Ctrl-C
             self.recv(done=True)
 
             logger.info("Connected successfully")
         except serial.SerialException as e:
-            raise SerialConnectionException(f"Connection failed: {e}")
+            raise SerialConnectionException(f"Connection failed: {e}") from e
 
     def _disconnect(self) -> None:
         """Close serial connection."""
         if self.connection and not self.dry_run:
             try:
-                self.connection.write([3, 3])  # Ctrl-C
+                self.connection.write(b'\x03\x03')  # Ctrl-C
                 self.recv(done=True)
                 self.connection.close()
                 logger.info("Disconnected")
@@ -170,12 +170,12 @@ class Uploader:
 
         try:
             cmd = line + '\r'
-            self.connection.write([ord(x) for x in cmd])
+            self.connection.write(cmd.encode('utf-8'))
             self.bytes_sent += len(cmd)
             time.sleep(self.COMMAND_WAIT)
             self.recv()
         except serial.SerialException as e:
-            raise SerialConnectionException(f"Send failed: {e}")
+            raise SerialConnectionException(f"Send failed: {e}") from e
 
     def recv(self, done: bool = False) -> None:
         """Receive data from device.
@@ -229,31 +229,33 @@ class Uploader:
             output_path: Destination file path
         """
         try:
-            with open(input_path, 'r', encoding='utf-8') as infile:
-                with open(output_path, 'w', encoding='utf-8') as outfile:
-                    for line in infile:
-                        line_stripped = line.strip()
+            with (
+                input_path.open(encoding='utf-8') as infile,
+                output_path.open('w', encoding='utf-8') as outfile,
+            ):
+                for line in infile:
+                    line_stripped = line.strip()
 
-                        # Skip blank lines
-                        if not line_stripped:
-                            if self.smash_level < 1:
-                                outfile.write('\n')
-                            continue
+                    # Skip blank lines
+                    if not line_stripped:
+                        if self.smash_level < 1:
+                            outfile.write('\n')
+                        continue
 
-                        # Skip full comment lines
-                        if line_stripped.startswith('#') and self.smash_level >= 2:
-                            continue
+                    # Skip full comment lines
+                    if line_stripped.startswith('#') and self.smash_level >= 2:
+                        continue
 
-                        # Remove inline comments (level 3)
-                        if '#' in line_stripped and self.smash_level >= 3:
-                            cleaned = line.rstrip().rsplit('#', 1)[0].rstrip()
-                            outfile.write(cleaned + '\n')
-                        else:
-                            outfile.write(line.rstrip() + '\n')
+                    # Remove inline comments (level 3)
+                    if '#' in line_stripped and self.smash_level >= 3:
+                        cleaned = line.rstrip().rsplit('#', 1)[0].rstrip()
+                        outfile.write(cleaned + '\n')
+                    else:
+                        outfile.write(line.rstrip() + '\n')
 
             logger.debug(f"Smashed: {input_path.name}")
-        except IOError as e:
-            raise UploaderException(f"Cannot smash file {input_path}: {e}")
+        except OSError as e:
+            raise UploaderException(f"Cannot smash file {input_path}: {e}") from e
 
     def _prepare_file(self, file_path: Path) -> Path:
         """Prepare file for upload (smash if needed).
@@ -298,16 +300,16 @@ class Uploader:
                 return
 
             # Open file on device
-            self.send(f"outfile=open('{remote_path}',mode='wb')")
+            self.send(f"outfile=open({remote_path!r},mode='wb')")
 
             # Send file in chunks
-            with open(prepared_file, 'rb') as f:
+            with prepared_file.open('rb') as f:
                 chunk_num = 0
                 while True:
                     data = f.read(self.FILEBLOCKSIZE)
                     if not data:
                         break
-                    self.send(f"outfile.write({data})")
+                    self.send(f"outfile.write({data!r})")
                     chunk_num += 1
                     if self.verbose and chunk_num % 10 == 0:
                         logger.debug(f"  {chunk_num} chunks sent...")
@@ -337,10 +339,14 @@ class Uploader:
 
         try:
             if parent:
-                cmd = f"if '{basename}' not in os.listdir('{parent}'): os.mkdir('{parent}/{basename}')"
+                full_path = f"{parent}/{basename}"
+                cmd = (
+                    f"if {basename!r} not in os.listdir({parent!r}): "
+                    f"os.mkdir({full_path!r})"
+                )
                 logger.debug(f"Creating: {dir_path}")
             else:
-                cmd = f"if '{basename}' not in os.listdir(): os.mkdir('{basename}')"
+                cmd = f"if {basename!r} not in os.listdir(): os.mkdir({basename!r})"
                 logger.debug(f"Creating: {basename}")
 
             self.send(cmd)
@@ -389,8 +395,8 @@ class Uploader:
                 ]
                 filtered_files.sort()
 
-                # Create directories
-                for d in filtered_files:
+                # Create directory once per walked directory (only if it holds files)
+                if filtered_files:
                     root_path = Path(root)
                     rel_path = root_path.relative_to(self.file_system_dir)
                     remote_dir = str(rel_path).replace('\\', '/')
@@ -405,7 +411,7 @@ class Uploader:
                     self._upload_file(local_file, remote_file)
 
             logger.info("=" * 60)
-            logger.info(f"Upload complete!")
+            logger.info("Upload complete!")
             logger.info(f"Files: {self.files_uploaded}, Directories: {self.dirs_created}")
             logger.info(f"Bytes sent: {self.bytes_sent}")
             logger.info("=" * 60)
@@ -429,7 +435,7 @@ class Uploader:
             logger.warning(f"Could not clean temp files: {e}")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description='Upload files to MicroPython device'
     )

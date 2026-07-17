@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Runs ruff, mypy and pytest before every commit. Blocks the commit on failure.
+#
+# Activated for this clone via:
+#   git config core.hooksPath .githooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+resolve_tool() {
+    local name="$1"
+    if [ -x "venv/bin/${name}" ]; then
+        echo "venv/bin/${name}"
+    elif command -v "${name}" >/dev/null 2>&1; then
+        command -v "${name}"
+    else
+        echo "error: '${name}' not found (checked venv/bin/ and PATH)" >&2
+        echo "install dev dependencies with: pip install -e \".[dev]\"" >&2
+        exit 1
+    fi
+}
+
+RUFF="$(resolve_tool ruff)"
+MYPY="$(resolve_tool mypy)"
+PYTEST="$(resolve_tool pytest)"
+
+echo "pre-commit: ruff check ..."
+"$RUFF" check .
+
+echo "pre-commit: mypy ..."
+"$MYPY" .
+
+echo "pre-commit: pytest ..."
+"$PYTEST" -q
+
+echo "pre-commit: all checks passed"

@@ -1,9 +1,9 @@
-import time
-import threading
-import serial
 import logging
-from typing import Callable, Optional
-from queue import Queue, Empty
+import threading
+import time
+from typing import Any, Callable, Optional
+
+import serial
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -12,20 +12,20 @@ logger = logging.getLogger(__name__)
 class PySignal:
     """Simple signal/slot mechanism for event handling"""
 
-    def __init__(self):
-        self.slots = []
+    def __init__(self) -> None:
+        self.slots: list[Callable[..., Any]] = []
 
-    def connect(self, callback: Callable) -> None:
+    def connect(self, callback: Callable[..., Any]) -> None:
         """Connect callback to signal"""
         if callback not in self.slots:
             self.slots.append(callback)
 
-    def disconnect(self, callback: Callable) -> None:
+    def disconnect(self, callback: Callable[..., Any]) -> None:
         """Disconnect callback from signal"""
         if callback in self.slots:
             self.slots.remove(callback)
 
-    def emit(self, *args, **kwargs) -> None:
+    def emit(self, *args: Any, **kwargs: Any) -> None:
         """Emit signal to all connected slots"""
         for callback in self.slots:
             try:
@@ -48,12 +48,6 @@ class SerialConnectionWrapper:
     - Automatic reconnection
     - Proper cleanup and resource management
     """
-
-    # Signals
-    recv_data = PySignal()
-    connected = PySignal()
-    disconnected = PySignal()
-    error = PySignal()
 
     def __init__(
             self,
@@ -86,8 +80,13 @@ class SerialConnectionWrapper:
         self.stop_signal = False
         self.recv_lock = threading.Lock()
         self.send_lock = threading.Lock()
-        self.recv_queue: Queue = Queue()
         self.connected_flag = False
+
+        # Signals (per-instance, so callbacks aren't shared across wrappers)
+        self.recv_data = PySignal()
+        self.connected = PySignal()
+        self.disconnected = PySignal()
+        self.error = PySignal()
 
         logger.info(f"SerialConnectionWrapper initialized: {port} @ {baudrate} baud")
 
@@ -186,12 +185,7 @@ class SerialConnectionWrapper:
 
         try:
             with self.send_lock:
-                # Convert string to bytes
-                if isinstance(data, str):
-                    data_bytes = [ord(x) for x in data]
-                else:
-                    data_bytes = data
-
+                data_bytes = data.encode('utf-8')
                 self.connection.write(data_bytes)
                 self.connection.flush()
 
@@ -278,16 +272,16 @@ class SerialConnectionWrapper:
         except Exception as e:
             logger.warning(f"Error flushing buffers: {e}")
 
-    def __enter__(self):
+    def __enter__(self) -> "SerialConnectionWrapper":
         """Context manager entry."""
         self.connect()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         """Context manager exit."""
         self.disconnect()
 
-    def __del__(self):
+    def __del__(self) -> None:
         """Destructor - ensure cleanup."""
         if self.is_connected():
             self.disconnect()
@@ -302,17 +296,17 @@ if __name__ == "__main__":
     )
 
 
-    def on_data(line):
+    def on_data(line: str) -> None:
         """Handle received data"""
         print(f">>> {line}")
 
 
-    def on_connected():
+    def on_connected() -> None:
         """Handle connection"""
         print("✓ Connected")
 
 
-    def on_error(msg):
+    def on_error(msg: str) -> None:
         """Handle errors"""
         print(f"✗ Error: {msg}")
 
@@ -341,4 +335,3 @@ if __name__ == "__main__":
 
     except Exception as e:
         print(f"Fatal error: {e}")
-    

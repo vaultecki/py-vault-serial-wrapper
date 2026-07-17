@@ -1,377 +1,191 @@
-# MicroPython Upload Tools
+# py-vault-serial-wrapper
 
-Improved versions of `REPLace.py` and `SerialConnectionWrapper` with error handling, logging, and threading.
+Zwei kleine, unabhängige Python-Skripte für den Umgang mit MicroPython-Geräten über eine serielle Verbindung:
+
+- **`REPLace.py`** – lädt einen lokalen Verzeichnisbaum über die REPL auf ein MicroPython-Gerät hoch.
+- **`serial_connection_wrapper.py`** – eine Wrapper-Klasse um `pyserial` mit Hintergrund-Thread und Signal/Slot-Callbacks für laufenden Datenempfang.
+
+Beides sind Hobby-Werkzeuge für den eigenen Gebrauch, keine gepflegte Bibliothek mit Stabilitätsgarantie. Ursprünglich basierend auf einem Upload-Skript von Clayton Darwin (claytondarwin.com), seitdem überarbeitet.
 
 ## Installation
 
 ```bash
-pip install -r requirements.txt
+pip install -e .
 ```
 
-**Requirements:**
-- Python 3.6+
-- PySerial >= 3.5
+Für Entwicklung (Linting, Type-Checking, Tests):
 
-## REPLace.py - File Upload Tool
-
-Upload entire directory trees to MicroPython devices via REPL connection.
-
-### Usage
-
-**Basic usage:**
 ```bash
-python replace.py COM3
+pip install -e ".[dev]"
 ```
 
-**With options:**
+Voraussetzung: Python 3.9+, PySerial ≥ 3.5.
+
+## REPLace.py – Datei-Upload
+
+Kopiert Dateien aus einem lokalen Verzeichnis über die REPL-Konsole auf das Gerät. Funktioniert, indem für jede Datei Python-Code (`open()`, `write()`, `close()`) an die REPL gesendet wird – es ist kein echtes Dateiübertragungsprotokoll, sondern "getippter" Code. Das ist simpel und funktioniert, aber langsamer als z. B. `mpremote` oder `ampy`, und bei sehr großen Dateien oder instabilen Verbindungen ist mit Aussetzern zu rechnen.
+
 ```bash
-# Dry-run to preview what would be uploaded
-python replace.py COM3 --dry-run
-
-# Upload specific directory
-python replace.py COM3 -d /path/to/files
-
-# Exclude specific files/directories
-python replace.py COM3 -e boot.py config.json __pycache__
-
-# Only upload specific files
-python replace.py COM3 -i main.py boot.py
-
-# Remove inline comments during upload (level 3)
-python replace.py COM3 --smash-level 3
-
-# Verbose output for debugging
-python replace.py COM3 -v
+python REPLace.py COM3                       # alles im aktuellen Verzeichnis hochladen
+python REPLace.py COM3 --dry-run              # nur anzeigen, was passieren würde
+python REPLace.py COM3 -d /pfad/zu/dateien
+python REPLace.py COM3 -e boot.py config.json __pycache__
+python REPLace.py COM3 -i main.py boot.py     # nur diese Dateien
+python REPLace.py COM3 --smash-level 3
+python REPLace.py COM3 -v
 ```
 
-### Full CLI Options
+### CLI-Optionen
 
 ```
 positional arguments:
-  port                  Serial port (e.g., COM3, /dev/ttyUSB0)
+  port                  Serieller Port (z. B. COM3, /dev/ttyUSB0)
 
 optional arguments:
-  -h, --help            Show help message
-  -d, --directory DIR   Local directory to upload (default: current)
-  -e, --exclude ITEMS   Basenames to exclude (default: REPLace.py, __pycache__, .git)
-  -i, --include ITEMS   Only upload these basenames (if set)
-  --no-smash            Do not remove comments/blank lines
-  --smash-level LEVEL   1=blank lines, 2=full comments, 3=inline comments (default: 2)
-  -n, --dry-run         Preview without uploading
-  -v, --verbose         Verbose debug output
+  -h, --help            Hilfe anzeigen
+  -d, --directory DIR   Lokales Verzeichnis (Standard: aktuelles Verzeichnis)
+  -e, --exclude ITEMS   Auszuschließende Basenamen (Standard: REPLace.py, __pycache__, .git)
+  -i, --include ITEMS   Nur diese Basenamen hochladen (falls gesetzt)
+  --no-smash            Kommentare/Leerzeilen nicht entfernen
+  --smash-level LEVEL   1=Leerzeilen, 2=volle Kommentarzeilen, 3=Inline-Kommentare (Standard: 2)
+  -n, --dry-run         Vorschau ohne Upload
+  -v, --verbose         Debug-Ausgabe
 ```
 
-### Smashing Levels
+### Smashing – bekannte Einschränkung
 
-**Level 1:** Remove blank lines only
-```python
-# Before
-def hello():
-    
-    print("world")
+"Smashing" entfernt vor dem Upload Kommentare/Leerzeilen, um Speicher auf dem Gerät zu sparen. Die Implementierung ist eine simple, zeilenbasierte Textmanipulation – sie versteht kein Python im eigentlichen Sinn. **Level 3 (Inline-Kommentare entfernen) schneidet den Text am letzten `#` einer Zeile ab, unabhängig davon, ob das `#` in einem String-Literal steht.** Code wie `pattern = "#123"` wird bei Level 3 kaputt geschnitten. Bei Level 3 also vorher prüfen, ob eigener Code `#` in Strings verwendet, oder `--no-smash` / niedrigeren Level nutzen.
 
-# After
-def hello():
-    print("world")
-```
-
-**Level 2:** Remove blank lines and full-line comments (default)
-```python
-# Before
-def hello():
-    # This is a comment
-    print("world")  # Inline comment kept
-
-# After
-def hello():
-    print("world")  # Inline comment kept
-```
-
-**Level 3:** Remove blank lines, comments, and inline comments
-```python
-# Before
-def hello():
-    # This is a comment
-    print("world")  # Inline comment
-
-# After
-def hello():
-    print("world")
-```
-
-### Usage in Python Code
+### Verwendung als Bibliothek
 
 ```python
-from replace import Uploader
+from REPLace import Uploader
 
-# Create uploader instance
 uploader = Uploader(
     port="COM3",
-    file_system_dir="/path/to/micropython/files",
+    file_system_dir="/pfad/zu/micropython/dateien",
     excludes=["test.py", "config"],
-    includes=[],  # Empty = upload all (except excludes)
     smash=True,
     smash_level=2,
     dry_run=False,
-    verbose=True
+    verbose=True,
 )
 
-# Run upload
-success = uploader.upload()
-if success:
-    print(f"Uploaded {uploader.files_uploaded} files")
+if uploader.upload():
+    print(f"{uploader.files_uploaded} Dateien hochgeladen")
 ```
 
-### Statistics
+## serial_connection_wrapper.py – Verbindungs-Handler
 
-After upload, the uploader provides statistics:
-```
-Files: 12, Directories: 4
-Bytes sent: 45,320
-```
+Verbindungsklasse um `pyserial`, mit eigenem Empfangs-Thread, Locking für gleichzeitiges Senden/Empfangen und einem simplen Signal/Slot-Mechanismus für Callbacks.
 
-## SerialConnectionWrapper - Connection Handler
-
-Robust serial connection with threading, signal/slot callbacks, and automatic cleanup.
-
-### Basic Usage
-
-**Simple example:**
 ```python
-from serial_wrapper import SerialConnectionWrapper
-
-# Create connection
-conn = SerialConnectionWrapper(port="COM3")
-
-# Connect
-conn.connect()
-
-# Send command
-conn.send("print('Hello')\r")
-
-# Receive callback
-def on_data(line):
-    print(f">>> {line}")
-
-conn.recv_data.connect(on_data)
-
-# Cleanup
-conn.disconnect()
-```
-
-**Using context manager (recommended):**
-```python
-from serial_wrapper import SerialConnectionWrapper
+from serial_connection_wrapper import SerialConnectionWrapper
 
 with SerialConnectionWrapper(port="COM3") as conn:
     conn.recv_data.connect(lambda line: print(f">>> {line}"))
-    
     conn.send("print('Hello')\r")
-    
-    # Connection automatically closed on exit
 ```
 
-### Signal/Slot System
+### Signale
 
-Connect callbacks to events:
+Jede Instanz hat eigene Signale (`recv_data`, `connected`, `disconnected`, `error`) – Callbacks werden nicht zwischen mehreren Wrapper-Instanzen geteilt.
 
 ```python
-def on_data_received(line):
-    print(f"Received: {line}")
-
-def on_connected():
-    print("Device connected!")
-
-def on_disconnected():
-    print("Device disconnected!")
-
-def on_error(message):
-    print(f"Error: {message}")
-
 conn = SerialConnectionWrapper(port="COM3")
-conn.recv_data.connect(on_data_received)
-conn.connected.connect(on_connected)
-conn.disconnected.connect(on_disconnected)
-conn.error.connect(on_error)
-
+conn.recv_data.connect(lambda line: print(f"Empfangen: {line}"))
+conn.connected.connect(lambda: print("Verbunden"))
+conn.disconnected.connect(lambda: print("Getrennt"))
+conn.error.connect(lambda msg: print(f"Fehler: {msg}"))
 conn.connect()
 ```
 
-### Constructor Options
+### Konstruktor-Optionen
 
 ```python
 SerialConnectionWrapper(
-    port="COM3",              # Serial port
-    baudrate=115200,          # Baud rate
-    timeout=0.1,              # Read timeout
-    auto_reset=False,         # Reset device on connection
-    recv_buffer_size=1024,    # Receive buffer size
-    recv_timeout=1.0          # Timeout for recv operations
-)
-```
-
-### Methods
-
-- `connect()` - Establish connection, returns True/False
-- `disconnect()` - Close connection and cleanup
-- `send(data, timeout=0.1)` - Send data to device
-- `is_connected()` - Check connection status
-- `flush()` - Flush input/output buffers
-
-## Advanced Examples
-
-### Interactive Shell
-
-```python
-from serial_wrapper import SerialConnectionWrapper
-import time
-
-with SerialConnectionWrapper(port="COM3") as conn:
-    conn.recv_data.connect(lambda line: print(f">>> {line}"))
-    
-    while conn.is_connected():
-        try:
-            user_input = input("MicroPython> ")
-            if user_input.lower() == 'exit':
-                break
-            conn.send(user_input + '\r', timeout=0.1)
-            time.sleep(0.2)
-        except KeyboardInterrupt:
-            print("\nExiting...")
-            break
-```
-
-### File Transfer with Verification
-
-```python
-from replace import Uploader
-import logging
-
-# Enable debug logging
-logging.basicConfig(level=logging.DEBUG)
-
-uploader = Uploader(
     port="COM3",
-    file_system_dir="./micropython_code",
-    excludes=["test.py", "secrets.py"],
-    dry_run=False,
-    verbose=True
+    baudrate=115200,
+    timeout=0.1,             # Read-Timeout in Sekunden
+    auto_reset=False,        # Gerät bei Verbindungsaufbau resetten
+    recv_buffer_size=1024,   # Größe der Lese-Chunks im Empfangs-Thread
+    recv_timeout=1.0,        # aktuell ungenutzt, siehe unten
 )
-
-try:
-    if uploader.upload():
-        print(f"✓ Successfully uploaded {uploader.files_uploaded} files")
-    else:
-        print("✗ Upload failed")
-except Exception as e:
-    print(f"✗ Error: {e}")
 ```
 
-### Logging Configuration
+`recv_timeout` wird derzeit nirgends ausgewertet – der Parameter existiert, hat aber keine Wirkung. Wird hier ehrlich erwähnt statt stillschweigend verschwiegen.
 
-Control logging verbosity:
+### Methoden
 
-```python
-import logging
+- `connect()` – Verbindung aufbauen, gibt `True`/`False` zurück
+- `disconnect()` – Verbindung schließen, Thread beenden
+- `send(data, timeout=0.1)` – String als UTF-8 senden
+- `is_connected()` – Verbindungsstatus
+- `flush()` – Puffer leeren
 
-# Quiet mode (errors only)
-logging.getLogger().setLevel(logging.ERROR)
+## Was diese Überarbeitung geändert hat
 
-# Info mode (default)
-logging.getLogger().setLevel(logging.INFO)
+Ausgangspunkt war eine Version mit einigen Bugs, die hier behoben wurden:
 
-# Debug mode (verbose)
-logging.getLogger().setLevel(logging.DEBUG)
+- **Geteilte Signale:** `recv_data`, `connected`, etc. waren als Klassenattribute definiert – alle Instanzen von `SerialConnectionWrapper` teilten sich dieselben Callback-Listen. Jetzt pro Instanz.
+- **Falsches Encoding beim Senden:** Daten wurden über `[ord(x) for x in data]` in eine Liste von Codepoints umgewandelt statt sauber UTF-8-kodiert. Für reinen ASCII-Text unauffällig, bei Umlauten/Sonderzeichen aber falsch (ein Byte statt Mehrbyte-UTF-8). Jetzt `data.encode('utf-8')`.
+- **Verzeichnisse mehrfach angelegt:** In `REPLace.py` wurde beim Upload für jede Datei in einem Verzeichnis erneut derselbe `mkdir`-Befehl gesendet (Schleifenvariable war ungenutzt) – bei einem Verzeichnis mit 10 Dateien also 10 überflüssige Roundtrips. Jetzt einmal pro Verzeichnis.
+- **String-Interpolation in generiertem Code:** Datei- und Verzeichnisnamen wurden ungequotet in den an die REPL gesendeten Python-Code eingesetzt (`f"open('{remote_path}', ...)"`). Ein Anführungszeichen im Dateinamen hätte den generierten Code kaputt gemacht. Jetzt über `!r` sauber gequotet.
+
+## Tests
+
+```bash
+pytest
 ```
 
-## Improvements Over Original
+26 Tests, alle gegen eine simulierte serielle Schnittstelle (`tests/fake_serial.py`) – **kein echtes MicroPython-Gerät wurde für diese Überarbeitung angeschlossen oder getestet.** Die Tests prüfen Verbindungslogik, Signalverhalten, Smashing-Level, Verzeichnis-Anlage und die oben genannten Bugfixes. Sie sind kein Ersatz für einen Test am echten Gerät.
 
-### REPLace.py
-✓ Exception handling with custom exception classes
-✓ Configurable via CLI arguments (no code editing needed)
-✓ Dry-run mode to preview uploads
-✓ Proper logging instead of print statements
-✓ Thread-safe buffer management with overflow protection
-✓ Path handling works on Windows/Linux/macOS
-✓ Smash level control (1, 2, or 3)
-✓ Upload statistics tracking
-✓ Better timeout and error handling
-✓ Type hints for better IDE support
+Linting und Type-Checking:
 
-### SerialConnectionWrapper
-✓ Proper threading with daemon threads
-✓ Thread-safe locks for send/receive
-✓ Signal/slot mechanism built-in (no external PySignal dependency)
-✓ Context manager support for automatic cleanup
-✓ Better error handling and reporting
-✓ Connection status tracking
-✓ Comprehensive logging
-✓ Configurable reset behavior
-✓ Proper resource cleanup on disconnect
-
-## Troubleshooting
-
-### Port Not Found
+```bash
+ruff check .
+mypy .
 ```
-SerialConnectionException: Cannot access port COM3
+
+Beide sind für `REPLace.py` und `serial_connection_wrapper.py` sauber konfiguriert (mypy im `strict`-Modus).
+
+### Pre-Commit-Hook
+
+`.githooks/pre-commit` lässt ruff, mypy und pytest vor jedem Commit laufen und bricht den Commit bei Fehlern ab. Ist Teil des Repos, muss aber pro Clone einmal aktiviert werden:
+
+```bash
+git config core.hooksPath .githooks
 ```
-- Check port name (use Device Manager on Windows)
-- Ensure device is connected
-- On Linux: `sudo adduser $USER dialout && reboot`
 
-### Slow Uploads
-- Reduce file size with `--smash-level 3`
-- Use `--includes` to upload only needed files
-- Increase `fileblocksize` if experiencing timeout errors
+(`core.hooksPath` ist lokale Git-Konfiguration, kein Repo-Inhalt – daher kein automatisches Greifen bei neuen Clones.)
 
-### Connection Drops During Upload
-- Increase timeouts in constructor
-- Reduce `fileblocksize` from 1024 to 512
-- Check USB cable quality
+## Bekannte Einschränkungen
 
-### "Not Connected" Error
-- Call `connect()` before `send()`
-- Check serial port is correct
-- Verify device is turned on
+- Uploads laufen über REPL-Codeausführung, nicht über ein Binärprotokoll – langsam bei großen Dateien, empfindlich gegenüber Verbindungsabbrüchen.
+- Smashing versteht kein echtes Python (siehe oben) – kann bei `#` in String-Literalen Code beschädigen.
+- `SerialConnectionWrapper.__del__` ruft beim Garbage Collection ggf. `disconnect()` auf; falls das während des Interpreter-Shutdowns passiert, kann das (folgenlos, aber unschön) Fehlermeldungen auf stderr erzeugen. Ist ein bekanntes Python-Idiom-Problem, keine Besonderheit dieses Projekts.
+- `recv_timeout`-Parameter ohne Wirkung (siehe oben).
+- Keine Windows/macOS-Tests durchgeführt – die plattformspezifischen Hinweise unten sind unverändert aus der ursprünglichen Doku übernommen, nicht verifiziert.
 
-## Platform Notes
-
-### Windows
-- Ports: `COM1`, `COM3`, `COM4` (check Device Manager)
-- May need administrator privileges
+## Plattform-Hinweise
 
 ### Linux
 ```bash
-# List available ports
 ls /dev/ttyUSB*
 ls /dev/ttyACM*
-
-# Add user to dialout group
-sudo adduser $USER dialout
-# Log out and back in
+sudo adduser $USER dialout   # dann aus- und wieder einloggen
 ```
+
+### Windows
+- Ports: `COM1`, `COM3`, … (Geräte-Manager)
+- ggf. Administratorrechte nötig
 
 ### macOS
 ```bash
-# List available ports
 ls /dev/tty.usbserial*
 ls /dev/tty.wchusbserial*
 ```
 
-## Performance Tips
+## Lizenz
 
-1. **Minimize file size** - Use `--smash-level 3` for production
-2. **Selective upload** - Use `--includes` if updating only a few files
-3. **Disable logging in production** - Set logging level to ERROR
-4. **Use appropriate chunk size** - Default 1024 bytes is usually optimal
-
-## License
-
-Original concept: Clayton Darwin (claytondarwin.com)
-Improvements: Production hardening, error handling, threading
-
-## See Also
-
-- Adafruit ampy (alternative upload tool)
-- WebREPL (browser-based REPL)
-- MicroPython official documentation: https://micropython.org
+Apache 2.0, siehe `LICENSE`. Ursprüngliches Upload-Konzept: Clayton Darwin (claytondarwin.com).
