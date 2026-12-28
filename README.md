@@ -1,191 +1,178 @@
 # py-vault-serial-wrapper
 
-Zwei kleine, unabhängige Python-Skripte für den Umgang mit MicroPython-Geräten über eine serielle Verbindung:
+Two small, independent Python modules for working with MicroPython devices over a serial connection:
 
-- **`REPLace.py`** – lädt einen lokalen Verzeichnisbaum über die REPL auf ein MicroPython-Gerät hoch.
-- **`serial_connection_wrapper.py`** – eine Wrapper-Klasse um `pyserial` mit Hintergrund-Thread und Signal/Slot-Callbacks für laufenden Datenempfang.
+- **`REPLace.py`** uploads a local directory tree to a device through its REPL. Command line tool and library.
+- **`serial_connection_wrapper.py`** wraps `pyserial` in a class with a background receive thread and signal/slot callbacks.
 
-Beides sind Hobby-Werkzeuge für den eigenen Gebrauch, keine gepflegte Bibliothek mit Stabilitätsgarantie. Ursprünglich basierend auf einem Upload-Skript von Clayton Darwin (claytondarwin.com), seitdem überarbeitet.
+These are hobby tools without any API stability guarantee.
 
 ## Installation
 
-```bash
-pip install -e .
-```
-
-Für Entwicklung (Linting, Type-Checking, Tests):
+Requires Python 3.9 or newer. PySerial is installed automatically.
 
 ```bash
-pip install -e ".[dev]"
+git clone https://github.com/vaultecki/py-vault-serial-wrapper.git
+cd py-vault-serial-wrapper
+pip install .
 ```
 
-Voraussetzung: Python 3.9+, PySerial ≥ 3.5.
-
-## REPLace.py – Datei-Upload
-
-Kopiert Dateien aus einem lokalen Verzeichnis über die REPL-Konsole auf das Gerät. Funktioniert, indem für jede Datei Python-Code (`open()`, `write()`, `close()`) an die REPL gesendet wird – es ist kein echtes Dateiübertragungsprotokoll, sondern "getippter" Code. Das ist simpel und funktioniert, aber langsamer als z. B. `mpremote` oder `ampy`, und bei sehr großen Dateien oder instabilen Verbindungen ist mit Aussetzern zu rechnen.
+## Uploading files with `REPLace.py`
 
 ```bash
-python REPLace.py COM3                       # alles im aktuellen Verzeichnis hochladen
-python REPLace.py COM3 --dry-run              # nur anzeigen, was passieren würde
-python REPLace.py COM3 -d /pfad/zu/dateien
-python REPLace.py COM3 -e boot.py config.json __pycache__
-python REPLace.py COM3 -i main.py boot.py     # nur diese Dateien
-python REPLace.py COM3 --smash-level 3
-python REPLace.py COM3 -v
+python REPLace.py /dev/ttyUSB0 -d path/to/project --dry-run   # preview only
+python REPLace.py /dev/ttyUSB0 -d path/to/project             # upload
+python REPLace.py COM3 -i main.py boot.py                     # only these files
+python REPLace.py COM3 -e secrets.py __pycache__ .git         # skip these files and directories
 ```
 
-### CLI-Optionen
+After `pip install`, `python -m REPLace` works from any directory.
 
-```
-positional arguments:
-  port                  Serieller Port (z. B. COM3, /dev/ttyUSB0)
+| Option | Meaning |
+| --- | --- |
+| `port` | Serial port, e.g. `COM3` or `/dev/ttyUSB0` |
+| `-d`, `--directory DIR` | Local directory to upload (default: current directory) |
+| `-e`, `--exclude NAME ...` | File or directory names to skip (default: `REPLace.py __pycache__ .git`) |
+| `-i`, `--include NAME ...` | Upload only files with these names |
+| `--no-smash` | Upload Python files unmodified |
+| `--smash-level {1,2,3}` | How much to strip from Python files (default: 2) |
+| `-n`, `--dry-run` | Show what would be uploaded without opening the port |
+| `-v`, `--verbose` | Also log the communication with the device |
 
-optional arguments:
-  -h, --help            Hilfe anzeigen
-  -d, --directory DIR   Lokales Verzeichnis (Standard: aktuelles Verzeichnis)
-  -e, --exclude ITEMS   Auszuschließende Basenamen (Standard: REPLace.py, __pycache__, .git)
-  -i, --include ITEMS   Nur diese Basenamen hochladen (falls gesetzt)
-  --no-smash            Kommentare/Leerzeilen nicht entfernen
-  --smash-level LEVEL   1=Leerzeilen, 2=volle Kommentarzeilen, 3=Inline-Kommentare (Standard: 2)
-  -n, --dry-run         Vorschau ohne Upload
-  -v, --verbose         Debug-Ausgabe
-```
+Good to know:
 
-### Smashing – bekannte Einschränkung
+- `--exclude` **replaces** the default list. Repeat `__pycache__` and `.git` if you still want to skip them.
+- Existing files on the device are overwritten. Files that no longer exist locally are not deleted.
+- Empty directories are not created.
+- The upload stops at the first error reported by the device, and the exit code is then 1. Files already sent stay on the device.
+- The running program is interrupted with Ctrl-C. The device is not restarted after the upload.
 
-"Smashing" entfernt vor dem Upload Kommentare/Leerzeilen, um Speicher auf dem Gerät zu sparen. Die Implementierung ist eine simple, zeilenbasierte Textmanipulation – sie versteht kein Python im eigentlichen Sinn. **Level 3 (Inline-Kommentare entfernen) schneidet den Text am letzten `#` einer Zeile ab, unabhängig davon, ob das `#` in einem String-Literal steht.** Code wie `pattern = "#123"` wird bei Level 3 kaputt geschnitten. Bei Level 3 also vorher prüfen, ob eigener Code `#` in Strings verwendet, oder `--no-smash` / niedrigeren Level nutzen.
+### Smashing
 
-### Verwendung als Bibliothek
+To save space on the device, `.py` files are stripped before the upload. Your local files are never changed.
+
+| Level | Removes |
+| --- | --- |
+| 1 | Blank lines |
+| 2 | Blank lines and full-line comments |
+| 3 | Blank lines and all comments |
+
+Files are processed with Python's tokenizer, so string literals, including docstrings, stay intact. A file that cannot be tokenized is uploaded unchanged, with a warning. Because lines are removed, line numbers in tracebacks from the device can differ from your source; use `--no-smash` while debugging.
+
+### Use as a library
 
 ```python
+import logging
+
 from REPLace import Uploader
 
+logging.basicConfig(level=logging.INFO)  # show progress
+
 uploader = Uploader(
-    port="COM3",
-    file_system_dir="/pfad/zu/micropython/dateien",
-    excludes=["test.py", "config"],
-    smash=True,
+    port="/dev/ttyUSB0",
+    file_system_dir="path/to/project",
+    excludes=["__pycache__", ".git"],  # nothing is excluded by default here
     smash_level=2,
-    dry_run=False,
-    verbose=True,
 )
 
 if uploader.upload():
-    print(f"{uploader.files_uploaded} Dateien hochgeladen")
+    print(f"{uploader.files_uploaded} files uploaded")
 ```
 
-## serial_connection_wrapper.py – Verbindungs-Handler
-
-Verbindungsklasse um `pyserial`, mit eigenem Empfangs-Thread, Locking für gleichzeitiges Senden/Empfangen und einem simplen Signal/Slot-Mechanismus für Callbacks.
+## Talking to a device with `SerialConnectionWrapper`
 
 ```python
+import time
+
 from serial_connection_wrapper import SerialConnectionWrapper
 
-with SerialConnectionWrapper(port="COM3") as conn:
-    conn.recv_data.connect(lambda line: print(f">>> {line}"))
+conn = SerialConnectionWrapper(port="/dev/ttyUSB0")
+conn.recv_data.connect(lambda line: print(f"Received: {line}"))
+conn.connected.connect(lambda: print("Connected"))
+conn.disconnected.connect(lambda: print("Disconnected"))
+conn.error.connect(lambda message: print(f"Error: {message}"))
+
+if conn.connect():
     conn.send("print('Hello')\r")
+    time.sleep(1)  # give the device time to answer
+    conn.disconnect()
 ```
 
-### Signale
-
-Jede Instanz hat eigene Signale (`recv_data`, `connected`, `disconnected`, `error`) – Callbacks werden nicht zwischen mehreren Wrapper-Instanzen geteilt.
+It also works as a context manager. `with` does not raise if the connection fails, so check `is_connected()`:
 
 ```python
-conn = SerialConnectionWrapper(port="COM3")
-conn.recv_data.connect(lambda line: print(f"Empfangen: {line}"))
-conn.connected.connect(lambda: print("Verbunden"))
-conn.disconnected.connect(lambda: print("Getrennt"))
-conn.error.connect(lambda msg: print(f"Fehler: {msg}"))
-conn.connect()
+with SerialConnectionWrapper(port="/dev/ttyUSB0") as conn:
+    if conn.is_connected():
+        conn.send("print('Hello')\r")
 ```
 
-### Konstruktor-Optionen
+### Signals
 
-```python
-SerialConnectionWrapper(
-    port="COM3",
-    baudrate=115200,
-    timeout=0.1,             # Read-Timeout in Sekunden
-    auto_reset=False,        # Gerät bei Verbindungsaufbau resetten
-    recv_buffer_size=1024,   # Größe der Lese-Chunks im Empfangs-Thread
-    recv_timeout=1.0,        # aktuell ungenutzt, siehe unten
-)
-```
+| Signal | Argument | Emitted when |
+| --- | --- | --- |
+| `recv_data` | `line: str` | A non-blank line was received (surrounding whitespace is removed) |
+| `connected` | none | The connection was established |
+| `disconnected` | none | The connection was closed or lost |
+| `error` | `message: str` | Connecting, sending or receiving failed |
 
-`recv_timeout` wird derzeit nirgends ausgewertet – der Parameter existiert, hat aber keine Wirkung. Wird hier ehrlich erwähnt statt stillschweigend verschwiegen.
+`recv_data` callbacks run in the receive thread. Keep them short, and hand the data over to your main thread if you use a GUI toolkit.
 
-### Methoden
+A lost connection, such as an unplugged device, emits `error` and `disconnected`. There is no automatic reconnect; call `connect()` again.
 
-- `connect()` – Verbindung aufbauen, gibt `True`/`False` zurück
-- `disconnect()` – Verbindung schließen, Thread beenden
-- `send(data, timeout=0.1)` – String als UTF-8 senden
-- `is_connected()` – Verbindungsstatus
-- `flush()` – Puffer leeren
+### Constructor options
 
-## Was diese Überarbeitung geändert hat
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `port` | `"COM3"` | Serial port |
+| `baudrate` | `115200` | Baud rate |
+| `timeout` | `0.1` | Read timeout in seconds |
+| `auto_reset` | `False` | Send `machine.reset()` after connecting |
+| `recv_buffer_size` | `1024` | Maximum number of bytes per read |
+| `recv_timeout` | `1.0` | Emit an unterminated line, such as the `>>> ` prompt, after this many seconds without new data |
 
-Ausgangspunkt war eine Version mit einigen Bugs, die hier behoben wurden:
+### Methods
 
-- **Geteilte Signale:** `recv_data`, `connected`, etc. waren als Klassenattribute definiert – alle Instanzen von `SerialConnectionWrapper` teilten sich dieselben Callback-Listen. Jetzt pro Instanz.
-- **Falsches Encoding beim Senden:** Daten wurden über `[ord(x) for x in data]` in eine Liste von Codepoints umgewandelt statt sauber UTF-8-kodiert. Für reinen ASCII-Text unauffällig, bei Umlauten/Sonderzeichen aber falsch (ein Byte statt Mehrbyte-UTF-8). Jetzt `data.encode('utf-8')`.
-- **Verzeichnisse mehrfach angelegt:** In `REPLace.py` wurde beim Upload für jede Datei in einem Verzeichnis erneut derselbe `mkdir`-Befehl gesendet (Schleifenvariable war ungenutzt) – bei einem Verzeichnis mit 10 Dateien also 10 überflüssige Roundtrips. Jetzt einmal pro Verzeichnis.
-- **String-Interpolation in generiertem Code:** Datei- und Verzeichnisnamen wurden ungequotet in den an die REPL gesendeten Python-Code eingesetzt (`f"open('{remote_path}', ...)"`). Ein Anführungszeichen im Dateinamen hätte den generierten Code kaputt gemacht. Jetzt über `!r` sauber gequotet.
+- `connect()` opens the port and returns `True` on success.
+- `disconnect()` stops the receive thread and closes the port.
+- `send(data, timeout=0.1)` sends a string as UTF-8, waits `timeout` seconds and returns `True` on success. Add `\r` yourself to run a REPL command.
+- `is_connected()` returns the connection state.
+- `flush()` sends pending output and discards unread input.
 
-## Tests
+## Finding the serial port
+
+`python -m serial.tools.list_ports` lists the available ports on every platform.
+
+| Platform | Typical names |
+| --- | --- |
+| Linux | `/dev/ttyUSB0`, `/dev/ttyACM0` |
+| Windows | `COM3` (see Device Manager) |
+| macOS | `/dev/tty.usbserial*`, `/dev/tty.usbmodem*` |
+
+If you get "Permission denied" on Linux, add yourself to the group that owns the port, then log out and back in. The group is `dialout` on Debian, Ubuntu and Fedora, and `uucp` on Arch:
 
 ```bash
+sudo usermod -aG dialout $USER
+```
+
+## Limitations
+
+- Files are sent as Python commands typed into the REPL, not with a binary protocol. This is slow for large files; [`mpremote`](https://docs.micropython.org/en/latest/reference/mpremote.html) is faster.
+- The uploader needs the standard `>>> ` prompt and always uses 115200 baud.
+- Version 0.2.0 was tested on Linux against the MicroPython 1.29 Unix port over a pseudo-terminal, not on a physical board. Windows and macOS are untested.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+git config core.hooksPath .githooks   # run all checks before every commit
+
+ruff check .
+mypy .
 pytest
 ```
 
-26 Tests, alle gegen eine simulierte serielle Schnittstelle (`tests/fake_serial.py`) – **kein echtes MicroPython-Gerät wurde für diese Überarbeitung angeschlossen oder getestet.** Die Tests prüfen Verbindungslogik, Signalverhalten, Smashing-Level, Verzeichnis-Anlage und die oben genannten Bugfixes. Sie sind kein Ersatz für einen Test am echten Gerät.
+The tests use a simulated serial port (`tests/fake_serial.py`), so no device is needed.
 
-Linting und Type-Checking:
+## License
 
-```bash
-ruff check .
-mypy .
-```
-
-Beide sind für `REPLace.py` und `serial_connection_wrapper.py` sauber konfiguriert (mypy im `strict`-Modus).
-
-### Pre-Commit-Hook
-
-`.githooks/pre-commit` lässt ruff, mypy und pytest vor jedem Commit laufen und bricht den Commit bei Fehlern ab. Ist Teil des Repos, muss aber pro Clone einmal aktiviert werden:
-
-```bash
-git config core.hooksPath .githooks
-```
-
-(`core.hooksPath` ist lokale Git-Konfiguration, kein Repo-Inhalt – daher kein automatisches Greifen bei neuen Clones.)
-
-## Bekannte Einschränkungen
-
-- Uploads laufen über REPL-Codeausführung, nicht über ein Binärprotokoll – langsam bei großen Dateien, empfindlich gegenüber Verbindungsabbrüchen.
-- Smashing versteht kein echtes Python (siehe oben) – kann bei `#` in String-Literalen Code beschädigen.
-- `SerialConnectionWrapper.__del__` ruft beim Garbage Collection ggf. `disconnect()` auf; falls das während des Interpreter-Shutdowns passiert, kann das (folgenlos, aber unschön) Fehlermeldungen auf stderr erzeugen. Ist ein bekanntes Python-Idiom-Problem, keine Besonderheit dieses Projekts.
-- `recv_timeout`-Parameter ohne Wirkung (siehe oben).
-- Keine Windows/macOS-Tests durchgeführt – die plattformspezifischen Hinweise unten sind unverändert aus der ursprünglichen Doku übernommen, nicht verifiziert.
-
-## Plattform-Hinweise
-
-### Linux
-```bash
-ls /dev/ttyUSB*
-ls /dev/ttyACM*
-sudo adduser $USER dialout   # dann aus- und wieder einloggen
-```
-
-### Windows
-- Ports: `COM1`, `COM3`, … (Geräte-Manager)
-- ggf. Administratorrechte nötig
-
-### macOS
-```bash
-ls /dev/tty.usbserial*
-ls /dev/tty.wchusbserial*
-```
-
-## Lizenz
-
-Apache 2.0, siehe `LICENSE`. Ursprüngliches Upload-Konzept: Clayton Darwin (claytondarwin.com).
+Apache 2.0, see [LICENSE](LICENSE). Based on an upload script by Clayton Darwin (claytondarwin.com).

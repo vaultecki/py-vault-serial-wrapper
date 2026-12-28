@@ -7,6 +7,12 @@ from fake_serial import FakeSerial
 from serial_connection_wrapper import PySignal, SerialConnectionWrapper
 
 
+def wait_for(condition, timeout=2):
+    deadline = time.time() + timeout
+    while time.time() < deadline and not condition():
+        time.sleep(0.01)
+
+
 class TestPySignal:
     def test_emit_calls_connected_slots(self):
         signal = PySignal()
@@ -162,3 +168,68 @@ class TestRecvWorker:
             wrapper.disconnect()
 
         assert received == ["hello", "world"]
+
+    def _receive(self, fake_serial_class, chunks, recv_timeout, expected):
+        wrapper = SerialConnectionWrapper(port="COM3", timeout=0.01, recv_timeout=recv_timeout)
+        received = []
+        wrapper.recv_data.connect(received.append)
+        wrapper.connect()
+        try:
+            fake_serial_class[0].read_queue.extend(chunks)
+            wait_for(lambda: received == expected)
+        finally:
+            wrapper.disconnect()
+        assert received == expected
+
+    def test_line_split_across_reads_is_emitted_once(self, fake_serial_class):
+        chunks = [b"hel", b"lo \xc3", b"\xbc\r\n"]
+        self._receive(fake_serial_class, chunks, 60, ["hello ü"])
+
+    def test_unterminated_line_is_emitted_after_recv_timeout(self, fake_serial_class):
+        self._receive(fake_serial_class, [b">>> "], 0.05, [">>>"])
+
+
+class TestConnectionState:
+    def test_lost_connection_is_reported_once(self, fake_serial_class):
+        wrapper = SerialConnectionWrapper(port="COM3", timeout=0.01)
+        errors, disconnects = [], []
+        wrapper.error.connect(errors.append)
+        wrapper.disconnected.connect(lambda: disconnects.append(True))
+        wrapper.connect()
+
+        def unplugged(_size):
+            raise serial.SerialException("device disconnected")
+
+        fake_serial_class[0].read = unplugged
+        wait_for(lambda: disconnects)
+
+        assert wrapper.is_connected() is False
+        assert fake_serial_class[0].is_open is False
+        wrapper.disconnect()
+        assert disconnects == [True]
+        assert len(errors) == 1
+
+    def test_disconnect_from_slot_closes_port(self, fake_serial_class):
+        wrapper = SerialConnectionWrapper(port="COM3", timeout=0.01)
+        wrapper.recv_data.connect(lambda _line: wrapper.disconnect())
+        wrapper.connect()
+        fake_serial_class[0].read_queue.append(b"bye\n")
+
+        wait_for(lambda: not wrapper.is_connected())
+
+        wrapper.recv_thread.join(timeout=1)
+        assert fake_serial_class[0].is_open is False
+
+    def test_connect_twice_keeps_first_connection(self, fake_serial_class):
+        with SerialConnectionWrapper(port="COM3", timeout=0.01) as wrapper:
+            assert wrapper.connect() is True
+            assert len(fake_serial_class) == 1
+
+    def test_disconnect_without_connection_emits_nothing(self):
+        wrapper = SerialConnectionWrapper(port="COM3")
+        disconnects = []
+        wrapper.disconnected.connect(lambda: disconnects.append(True))
+
+        wrapper.disconnect()
+
+        assert disconnects == []
