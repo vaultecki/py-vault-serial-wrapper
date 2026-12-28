@@ -1,4 +1,6 @@
+import codecs
 import logging
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -27,7 +29,7 @@ class PySignal:
 
     def emit(self, *args: Any, **kwargs: Any) -> None:
         """Emit signal to all connected slots"""
-        for callback in self.slots:
+        for callback in list(self.slots):
             try:
                 callback(*args, **kwargs)
             except Exception as e:
@@ -45,7 +47,7 @@ class SerialConnectionWrapper:
     Features:
     - Thread-safe serial communication
     - Non-blocking receive with signal/slot callbacks
-    - Automatic reconnection
+    - Detects lost connections (e.g. unplugged device)
     - Proper cleanup and resource management
     """
 
@@ -66,7 +68,8 @@ class SerialConnectionWrapper:
             timeout: Serial read timeout in seconds
             auto_reset: Automatically reset device on connection
             recv_buffer_size: Size of receive buffer chunks
-            recv_timeout: Timeout for receive thread operations
+            recv_timeout: Emit an unterminated line (e.g. a prompt) after this many
+                seconds without new data
         """
         self.port = port
         self.baudrate = baudrate
@@ -80,6 +83,7 @@ class SerialConnectionWrapper:
         self.stop_signal = False
         self.recv_lock = threading.Lock()
         self.send_lock = threading.Lock()
+        self.state_lock = threading.Lock()
         self.connected_flag = False
 
         # Signals (per-instance, so callbacks aren't shared across wrappers)
@@ -94,8 +98,12 @@ class SerialConnectionWrapper:
         """Establish serial connection.
 
         Returns:
-            True if successful, False otherwise
+            True if successful (or already connected), False otherwise
         """
+        if self.is_connected():
+            logger.warning("Already connected")
+            return True
+
         try:
             logger.info(f"Connecting to {self.port}...")
 
@@ -121,9 +129,9 @@ class SerialConnectionWrapper:
                 daemon=True,
                 name="SerialRecvThread"
             )
+            self.connected_flag = True
             self.recv_thread.start()
 
-            self.connected_flag = True
             logger.info("Connected successfully")
             self.connected.emit()
 
@@ -138,13 +146,31 @@ class SerialConnectionWrapper:
 
         except serial.SerialException as e:
             logger.error(f"Connection failed: {e}")
+            self._close_connection()
             self.error.emit(f"Connection error: {e}")
-            self.connected_flag = False
             return False
         except Exception as e:
             logger.error(f"Unexpected error during connection: {e}")
+            self._close_connection()
             self.error.emit(f"Unexpected error: {e}")
             return False
+
+    def _close_connection(self) -> bool:
+        """Close the port and clear the connected state.
+
+        Returns:
+            True if this call ended an established connection
+        """
+        with self.state_lock:
+            was_connected = self.connected_flag
+            self.connected_flag = False
+        self.stop_signal = True
+        if self.connection:
+            try:
+                self.connection.close()
+            except Exception as e:
+                logger.warning(f"Error closing port: {e}")
+        return was_connected
 
     def disconnect(self) -> None:
         """Close serial connection and cleanup resources."""
@@ -154,17 +180,17 @@ class SerialConnectionWrapper:
             # Signal receive thread to stop
             self.stop_signal = True
 
-            # Wait for receive thread to finish
-            if self.recv_thread and self.recv_thread.is_alive():
+            # Wait for receive thread to finish (unless a slot running in it called us)
+            if (
+                    self.recv_thread
+                    and self.recv_thread is not threading.current_thread()
+                    and self.recv_thread.is_alive()
+            ):
                 self.recv_thread.join(timeout=2)
 
-            # Close serial connection
-            if self.connection and self.connection.is_open:
-                self.connection.close()
-
-            self.connected_flag = False
-            logger.info("Disconnected")
-            self.disconnected.emit()
+            if self._close_connection():
+                logger.info("Disconnected")
+                self.disconnected.emit()
 
         except Exception as e:
             logger.error(f"Error during disconnect: {e}")
@@ -212,42 +238,47 @@ class SerialConnectionWrapper:
         Runs in background thread and emits signals when data received.
         """
         logger.info("Receive thread started")
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        pending = ''  # start of a line whose end has not arrived yet
+        last_data = time.monotonic()
 
         try:
             while not self.stop_signal:
-                try:
-                    with self.recv_lock:
-                        if not self.connection or not self.connection.is_open:
-                            break
+                with self.recv_lock:
+                    if not self.connection or not self.connection.is_open:
+                        break
+                    data = self.connection.read(self.recv_buffer_size)
 
-                        data = self.connection.read(self.recv_buffer_size)
+                if data:
+                    last_data = time.monotonic()
+                    *lines, pending = (pending + decoder.decode(data)).split('\n')
+                    for line in lines:
+                        self._emit_line(line)
+                elif pending and time.monotonic() - last_data >= self.recv_timeout:
+                    self._emit_line(pending)
+                    pending = ''
 
-                    if data:
-                        try:
-                            decoded = data.decode('utf-8', errors='replace')
+                time.sleep(0.01)  # Small delay to prevent CPU spinning
 
-                            # Process each line
-                            for line in decoded.split('\n'):
-                                line = line.strip('\r').strip()
-                                if line:
-                                    logger.debug(f"Received: {repr(line)}")
-                                    self.recv_data.emit(line)
-
-                        except Exception as e:
-                            logger.warning(f"Error decoding data: {e}")
-
-                    time.sleep(0.01)  # Small delay to prevent CPU spinning
-
-                except serial.SerialException as e:
-                    logger.error(f"Serial error in receive thread: {e}")
-                    self.error.emit(f"Receive error: {e}")
-                    break
-                except Exception as e:
-                    logger.warning(f"Error in receive thread: {e}")
-                    continue
+        except Exception as e:
+            # Closing the port while read() is running also ends up here
+            if not self.stop_signal:
+                logger.error(f"Connection lost: {e}")
+                was_connected = self._close_connection()
+                self.error.emit(f"Receive error: {e}")
+                if was_connected:
+                    self.disconnected.emit()
 
         finally:
+            self._emit_line(pending)
             logger.info("Receive thread stopped")
+
+    def _emit_line(self, line: str) -> None:
+        """Emit recv_data for a line, ignoring blank ones."""
+        line = line.strip()
+        if line:
+            logger.debug(f"Received: {line!r}")
+            self.recv_data.emit(line)
 
     def is_connected(self) -> bool:
         """Check if connected to device.
@@ -313,11 +344,13 @@ if __name__ == "__main__":
 
     # Connect using context manager (recommended)
     try:
-        with SerialConnectionWrapper(port="COM3", auto_reset=False) as conn:
-            conn.recv_data.connect(on_data)
-            conn.connected.connect(on_connected)
-            conn.error.connect(on_error)
+        # Connect slots first, so that they see the connection being established
+        wrapper = SerialConnectionWrapper(port=sys.argv[1] if len(sys.argv) > 1 else "COM3")
+        wrapper.recv_data.connect(on_data)
+        wrapper.connected.connect(on_connected)
+        wrapper.error.connect(on_error)
 
+        with wrapper as conn:
             # Send commands
             conn.send("print('Hello from MicroPython')\r")
             time.sleep(0.5)

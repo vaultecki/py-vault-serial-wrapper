@@ -38,3 +38,34 @@ class FakeSerial:
 
     def close(self) -> None:
         self.is_open = False
+
+
+class FakeRepl(FakeSerial):
+    """Imitates the MicroPython friendly REPL: echo, output, prompt.
+
+    Like the real one, it answers a single-line compound statement with a
+    "..." prompt instead of executing it.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.commands: list = []
+        self.errors: dict = {}  # command prefix -> exception line to report
+
+    def write(self, data: bytes) -> int:
+        if data == b"\x03\x03":
+            self.read_queue.append(b"\r\n>>> \r\n>>> ")
+            return super().write(data)
+
+        command = data.decode().rstrip("\r")
+        self.commands.append(command)
+        response = command + "\r\n"
+        for prefix, error in self.errors.items():
+            if command.startswith(prefix):
+                response += (
+                    "Traceback (most recent call last):\r\n"
+                    f'  File "<stdin>", line 1, in <module>\r\n{error}\r\n'
+                )
+        response += "... " if command.startswith(("if ", "for ")) else ">>> "
+        self.read_queue.append(response.encode())
+        return super().write(data)
